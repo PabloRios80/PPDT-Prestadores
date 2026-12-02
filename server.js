@@ -34,6 +34,8 @@ function dniVariantes(dni) {
   const canon = digitos.replace(/^0+/, "");
   const set = new Set([original, digitos, canon]);
   if (canon && canon.length < 8) set.add(canon.padStart(8, "0"));
+  // Documentos viejos (LC/LE) guardados con letra adelante: F6287228 / M6287228.
+  if (canon) { set.add("F" + canon); set.add("M" + canon); }
   return [...set].filter(Boolean);
 }
 
