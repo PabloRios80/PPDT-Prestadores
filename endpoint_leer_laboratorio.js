@@ -97,79 +97,142 @@ Todos los estados (NEGATIVO, REACTIVO, DETECTABLE, etc.) deben ir en MAYÚSCULAS
 Si un valor no aparece en el informe, poné null. Sé preciso con los números y unidades exactamente como aparecen en el documento (excepto las normalizaciones indicadas arriba).`;
 
 
-// Convierte un PDF (buffer) en un array de imágenes PNG en base64, una por página
-async function pdfABase64Imagenes(buffer) {
-  const data = new Uint8Array(buffer);
+// Abre el PDF una sola vez (lo usan la extracción de texto y el render)
+async function abrirPDF(buffer) {
   const canvasFactory = new NodeCanvasFactory();
   const pdf = await pdfjsLib.getDocument({
-    data,
+    data: new Uint8Array(buffer),
     canvasFactory,
     standardFontDataUrl: STANDARD_FONT_DATA_URL,
   }).promise;
+  return { pdf, canvasFactory };
+}
 
-  const imagenes = [];
+// Extrae el texto del PDF de dos formas:
+//  - texto: todo seguido (lo usa corregirSerologiasECLIA, no cambiar formato)
+//  - textoLineas: reconstruido renglón por renglón según la posición en la
+//    página, para que cada valor quede junto a su práctica al mandarlo a la IA
+async function extraerTextoPDF(pdf) {
   let texto = "";
+  const paginas = [];
   for (let i = 1; i <= pdf.numPages; i++) {
     const page = await pdf.getPage(i);
     try {
       const tc = await page.getTextContent();
       texto += tc.items.map((x) => x.str).join(" ") + "\n";
+      const renglones = [];
+      for (const it of tc.items) {
+        if (!it.str || !it.str.trim()) continue;
+        const x = it.transform[4];
+        const y = it.transform[5];
+        let r = renglones.find((rr) => Math.abs(rr.y - y) <= 3);
+        if (!r) renglones.push((r = { y, items: [] }));
+        r.items.push({ x, str: it.str });
+      }
+      renglones.sort((a, b) => b.y - a.y);
+      paginas.push(
+        renglones
+          .map((r) => r.items.sort((a, b) => a.x - b.x).map((it) => it.str.trim()).join("  "))
+          .join("\n"),
+      );
     } catch (e) {
-      /* PDF escaneado o sin capa de texto: seguimos solo con la imagen */
+      /* PDF escaneado o sin capa de texto */
     }
+  }
+  return { texto, textoLineas: paginas.join("\n\n--- página siguiente ---\n\n") };
+}
+
+// Convierte cada página en una imagen PNG en base64
+async function renderizarPaginas(pdf, canvasFactory) {
+  const imagenes = [];
+  for (let i = 1; i <= pdf.numPages; i++) {
+    const page = await pdf.getPage(i);
     const viewport = page.getViewport({ scale: 2.0 });
-
-    const canvasAndContext = canvasFactory.create(
-      viewport.width,
-      viewport.height,
-    );
-
-    await page.render({
-      canvasContext: canvasAndContext.context,
-      viewport,
-      canvasFactory,
-    }).promise;
-
-    const base64 = canvasAndContext.canvas
-      .toBuffer("image/png")
-      .toString("base64");
-    imagenes.push(base64);
-
+    const canvasAndContext = canvasFactory.create(viewport.width, viewport.height);
+    await page.render({ canvasContext: canvasAndContext.context, viewport, canvasFactory }).promise;
+    imagenes.push(canvasAndContext.canvas.toBuffer("image/png").toString("base64"));
     canvasFactory.destroy(canvasAndContext);
   }
+  return imagenes;
+}
+
+// Compatibilidad: misma firma que antes
+async function pdfABase64Imagenes(buffer) {
+  const { pdf, canvasFactory } = await abrirPDF(buffer);
+  const { texto } = await extraerTextoPDF(pdf);
+  const imagenes = await renderizarPaginas(pdf, canvasFactory);
   return { imagenes, texto };
 }
 
-// Envía las imágenes a Claude y devuelve el JSON de valores extraídos
-async function leerValoresLaboratorioConClaude(buffer) {
-  const { imagenes, texto } = await pdfABase64Imagenes(buffer);
+// ¿El texto del PDF alcanza para leer el informe sin mandar imágenes?
+// Exige texto real con varias prácticas de laboratorio y números. Los PDF
+// "imagen" (Microsoft Print to PDF, impresión de navegador, fotos) no pasan.
+const PALABRAS_LAB = /GLUCEMIA|GLUCOSA|COLESTEROL|TRIGLIC|CREATININA|HDL|LDL|HIV|VIH|VDRL|HEPATITIS|CHAGAS|PSA|HEMOGLOBINA|ALBUMIN/gi;
+function textoAlcanza(textoLineas) {
+  const t = String(textoLineas || "");
+  if (t.replace(/\s+/g, "").length < 300) return false;
+  const practicas = new Set((t.match(PALABRAS_LAB) || []).map((p) => p.toUpperCase()));
+  const numeros = (t.match(/\d+[.,]\d+|\d{2,}/g) || []).length;
+  return practicas.size >= 3 && numeros >= 6;
+}
 
-  const content = [{ type: "text", text: PROMPT_LABORATORIO }];
-  for (const img of imagenes) {
-    content.push({
-      type: "image",
-      source: { type: "base64", media_type: "image/png", data: img },
-    });
-  }
+function contarValores(v) {
+  return Object.entries(v || {}).filter(
+    ([k, x]) => k !== "dni_paciente" && x !== null && x !== undefined && String(x).trim() !== "",
+  ).length;
+}
 
+async function pedirValoresAClaude(content) {
   const response = await anthropic.messages.create({
     model: "claude-haiku-4-5-20251001",
     max_tokens: 1500,
     messages: [{ role: "user", content }],
   });
-
   const textoRespuesta = response.content[0].text.trim();
-
-  // Limpiar posibles backticks/markdown que el modelo pueda agregar
   const jsonLimpio = textoRespuesta
     .replace(/^```json\s*/i, "")
     .replace(/^```\s*/, "")
     .replace(/```\s*$/, "")
     .trim();
+  return JSON.parse(jsonLimpio);
+}
 
-  const valores = JSON.parse(jsonLimpio);
+// Lee el informe con Claude. Si el PDF tiene texto, manda SOLO el texto
+// (mucho más barato y sin errores de lectura de imagen, como "R" leída "8").
+// Si no tiene texto, o con el texto casi no se encuentran valores, manda las
+// imágenes de las páginas como siempre.
+async function leerValoresLaboratorioConClaude(buffer) {
+  const { pdf, canvasFactory } = await abrirPDF(buffer);
+  const { texto, textoLineas } = await extraerTextoPDF(pdf);
+
+  if (textoAlcanza(textoLineas)) {
+    const valoresTexto = await pedirValoresAClaude([
+      {
+        type: "text",
+        text:
+          PROMPT_LABORATORIO +
+          "\n\nEl informe viene como TEXTO extraído del PDF original, renglón por renglón (no hay imagen). Leé cada valor de su propio renglón:\n\n" +
+          textoLineas,
+      },
+    ]);
+    if (contarValores(valoresTexto) >= 3) {
+      console.log(`🧾 Laboratorio leído por TEXTO (sin imágenes), ${pdf.numPages} pág.`);
+      return corregirSerologiasECLIA(valoresTexto, texto);
+    }
+    console.log("🧾 El texto del PDF no alcanzó; se lee con imágenes");
+  }
+
+  const imagenes = await renderizarPaginas(pdf, canvasFactory);
+  const content = [{ type: "text", text: PROMPT_LABORATORIO }];
+  for (const img of imagenes) {
+    content.push({ type: "image", source: { type: "base64", media_type: "image/png", data: img } });
+  }
+  console.log(`🖼️ Laboratorio leído por IMAGEN, ${imagenes.length} pág.`);
+  const valores = await pedirValoresAClaude(content);
   return corregirSerologiasECLIA(valores, texto);
 }
+
+/* (fin del bloque de lectura) */
 
 // ==========================================
 // CORRECCIÓN DETERMINÍSTICA DE SEROLOGÍAS ECLIA (sin IA)
