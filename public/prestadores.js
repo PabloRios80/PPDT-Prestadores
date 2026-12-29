@@ -421,6 +421,16 @@ function abrirModal(codigo, descripcion, idPractica = null, completarInforme = f
   document.getElementById("archivoPdf").value = "";
   const linkInput = document.getElementById("linkDrivePractica");
   if (linkInput) linkInput.value = "";
+  // Polipectomía: solo al cargar una VCC (la autorización siempre es por VCC)
+  const bloquePoli = document.getElementById("bloquePolipectomia");
+  const chkPoli = document.getElementById("chkPolipectomia");
+  const descNorm = (descripcion || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const esVcc =
+    !completarInforme &&
+    (/^0*205011$/.test(String(codigo || "")) || /videocolono|colonoscop|\bvcc\b/.test(descNorm)) &&
+    !descNorm.includes("polipectom");
+  if (chkPoli) chkPoli.checked = false;
+  if (bloquePoli) bloquePoli.classList.toggle("hidden", !esVcc);
   document.getElementById("modalCarga").classList.remove("hidden");
 }
 
@@ -554,7 +564,12 @@ async function guardarPractica() {
     nombrePrestador: prestadorActual.nombre,
     idPractica: practicaActual.id || null,
     completarInforme: !!practicaActual.completarInforme,
+    esPolipectomia: !!document.getElementById("chkPolipectomia")?.checked &&
+      !document.getElementById("bloquePolipectomia")?.classList.contains("hidden"),
   };
+  if (payload.esPolipectomia &&
+      !confirm("Vas a cargar esta VCC como POLIPECTOMÍA. Se factura solo la polipectomía. ¿Confirmás?"))
+    return;
   // Verificar si ya fue cargada
   if (!practicaActual.completarInforme) try {
     const resCheck = await fetch("/verificarPracticasDuplicadas", {

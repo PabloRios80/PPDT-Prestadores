@@ -733,6 +733,7 @@ app.post("/savePracticeResult", async (req, res) => {
     nombrePrestador,
     idPractica, // id de la fila en la que el prestador tocó "CARGAR" (opcional)
     completarInforme, // true = subir el informe a una práctica YA realizada que no lo tiene
+    esPolipectomia, // true = la VCC autorizada terminó en polipectomía
   } = req.body;
 
   // Código de prestación oficial por descripción — el algoritmo que crea
@@ -774,6 +775,18 @@ app.post("/savePracticeResult", async (req, res) => {
   };
   let codigoResuelto =
     CODIGOS_POR_DESCRIPCION[(descripcion || "").toLowerCase().trim()] || null;
+
+  // ── VCC que terminó en POLIPECTOMÍA ──
+  // La autorización siempre es por VCC (205011). Si durante el estudio se
+  // hizo polipectomía, la MISMA fila pasa a 205012: nunca se facturan las
+  // dos. El paquete (anestesia, descartables, ECG, consulta y biopsia, según
+  // Santa Fe o Rosario) lo arma la base sola (fn_armar_paquete) al quedar
+  // REALIZADA con 205012.
+  const descNormVcc = (descripcion || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const esDescVcc = /videocolono|colonoscop|\bvcc\b/.test(descNormVcc) && !descNormVcc.includes("polipectom");
+  const convertirAPolipectomia = !!esPolipectomia && (esDescVcc || /^0*205011$/.test(String(req.body.codigo || "")));
+  const DESCRIPCION_POLIPECTOMIA = "PPDTE - POLIPECTOMIA ENDOSCÓPICA COLÓNICA";
+  if (convertirAPolipectomia) codigoResuelto = "205012";
 
   const MAPA_LAB_HISTORICAS = {
     somf: "somf",
@@ -1031,6 +1044,12 @@ app.post("/savePracticeResult", async (req, res) => {
         .from("practicas_autorizadas")
         .update({
           estado: "REALIZADA",
+          ...(convertirAPolipectomia
+            ? {
+                descripcion_practica: DESCRIPCION_POLIPECTOMIA,
+                observaciones: "Autorizada como VCC; durante el estudio se realizó polipectomía (se factura solo la polipectomía).",
+              }
+            : {}),
           resultado_texto: resultadoValor,
           enlace_pdf: enlacePdf,
           fecha_carga: new Date().toISOString(),
@@ -1057,7 +1076,7 @@ app.post("/savePracticeResult", async (req, res) => {
         .insert({
           dni,
           nombre_completo: nombreCompleto,
-          descripcion_practica: descripcion,
+          descripcion_practica: convertirAPolipectomia ? DESCRIPCION_POLIPECTOMIA : descripcion,
           codigo_prestacion: codigoResuelto,
           estado: "REALIZADA",
           resultado_texto: resultadoValor,
@@ -1066,7 +1085,9 @@ app.post("/savePracticeResult", async (req, res) => {
           fecha_carga: new Date().toISOString(),
           id_prestador: idPrestador?.toString(),
           nombre_prestador: nombrePrestador,
-          observaciones: "Cargado sin autorización previa del algoritmo",
+          observaciones: convertirAPolipectomia
+            ? "Cargado sin autorización previa del algoritmo (VCC con polipectomía)"
+            : "Cargado sin autorización previa del algoritmo",
           origen: "prestador",
           id_sede_dp: idSedeReal,
         });
@@ -1483,7 +1504,7 @@ app.delete("/eliminarPractica/:id", async (req, res) => {
   try {
     const { data: fila } = await supabase
       .from("practicas_autorizadas")
-      .select("dni, descripcion_practica, fecha_carga, cargado_sios, origen")
+      .select("dni, descripcion_practica, fecha_carga, cargado_sios, origen, codigo_prestacion")
       .eq("id", req.params.id)
       .maybeSingle();
 
@@ -1516,6 +1537,29 @@ app.delete("/eliminarPractica/:id", async (req, res) => {
         });
       }
     }
+
+    // Paquete (VCC, polipectomía, PAP, control visión): si alguna práctica
+    // del paquete ya se facturó en SIOS, no se puede eliminar. Si no, se
+    // borran las filas que armó el paquete y se sueltan las que adoptó.
+    const { data: delPaquete } = await supabase
+      .from("practicas_autorizadas")
+      .select("id, origen, cargado_sios")
+      .eq("paquete_de", req.params.id);
+    if ((delPaquete || []).some((x) => x.cargado_sios)) {
+      return res.status(409).json({
+        success: false,
+        message: "Parte del paquete de esta práctica ya fue facturada en SIOS y no se puede eliminar. Avisá a la coordinación.",
+      });
+    }
+    const idsArmados = (delPaquete || []).filter((x) => x.origen === "paquete").map((x) => x.id);
+    const idsAdoptados = (delPaquete || []).filter((x) => x.origen !== "paquete").map((x) => x.id);
+    if (idsArmados.length)
+      await supabase.from("practicas_autorizadas").delete().in("id", idsArmados);
+    if (idsAdoptados.length)
+      await supabase
+        .from("practicas_autorizadas")
+        .update({ paquete_de: null, estado: "AUTORIZADA", fecha_carga: null })
+        .in("id", idsAdoptados);
 
     // Una fila que creó el propio portal ("sin autorización previa") no
     // es una autorización: se borra del todo. Antes se reseteaba a
@@ -1563,9 +1607,13 @@ app.delete("/eliminarPractica/:id", async (req, res) => {
         .eq("fecha_carga", fila.fecha_carga);
       if (error) throw error;
     } else {
+      // Una polipectomía que vino de una VCC autorizada vuelve a ser VCC.
+      const volverAVcc = /^0*205012$/.test(String(fila.codigo_prestacion || ""))
+        ? { codigo_prestacion: "205011", descripcion_practica: "videocolonoscopia - VCC", no_facturar: false }
+        : {};
       const { error } = await supabase
         .from("practicas_autorizadas")
-        .update(resetCampos)
+        .update({ ...resetCampos, ...volverAVcc })
         .eq("id", req.params.id);
       if (error) throw error;
     }
