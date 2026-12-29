@@ -941,9 +941,17 @@ app.post("/savePracticeResult", async (req, res) => {
     if (idPractica) {
       const { data: filaElegida } = await supabase
         .from("practicas_autorizadas")
-        .select("id, dni, estado, enlace_pdf, resultado_texto, fecha_carga")
+        .select("id, dni, estado, enlace_pdf, resultado_texto, fecha_carga, paquete_de")
         .eq("id", idPractica)
         .maybeSingle();
+      // Las prácticas de un paquete (anestesia, descartables, ECG, consulta,
+      // biopsia...) no llevan informe propio: va en la práctica principal.
+      if (filaElegida && filaElegida.paquete_de) {
+        return res.status(400).json({
+          success: false,
+          message: "Esta práctica forma parte del paquete y no necesita informe propio. Subí el informe en la práctica principal (VCC, polipectomía o PAP).",
+        });
+      }
       if (filaElegida && filaElegida.dni === dni && filaElegida.estado === "AUTORIZADA") {
         existente = filaElegida;
       } else if (

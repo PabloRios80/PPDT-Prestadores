@@ -199,6 +199,23 @@ async function buscarPracticas() {
         lista.appendChild(tituloRealizadas);
 
         realizadas.forEach((p) => {
+          // Práctica que forma parte del paquete de otra (anestesia,
+          // descartables, ECG, consulta, biopsia de una VCC/polipectomía,
+          // cepillado de un PAP...): no lleva informe propio ni se elimina
+          // sola; se maneja desde la práctica principal.
+          if (p.paquete_de) {
+            const divPaq = document.createElement("div");
+            divPaq.className =
+              "bg-gray-50 p-3 rounded-lg border border-gray-200 border-l-4 border-l-gray-300 flex justify-between items-center opacity-75 ml-6";
+            divPaq.innerHTML = `
+              <div>
+                <p class="text-sm text-gray-600">${p.descripcion_practica}</p>
+                <p class="text-xs text-gray-400">Incluida en el paquete — no requiere informe</p>
+              </div>
+              <span class="bg-gray-100 text-gray-600 px-3 py-1 rounded-full text-xs font-bold">✓ INCLUIDA</span>`;
+            lista.appendChild(divPaq);
+            return;
+          }
           const div = document.createElement("div");
           div.className =
             "bg-gray-50 p-4 rounded-lg border border-gray-200 border-l-4 border-l-green-500 flex justify-between items-center opacity-75";
